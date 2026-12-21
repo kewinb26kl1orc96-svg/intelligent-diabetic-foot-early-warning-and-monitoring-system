@@ -1,0 +1,201 @@
+#include <WiFi.h>
+#include <ESP_Mail_Client.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ---------- EDIT THESE ----------
+#define WIFI_SSID       "YOUR_HOTSPOT_NAME"
+#define WIFI_PASS       "YOUR_HOTSPOT_PASSWORD"
+#define SENDER_EMAIL    "sender@gmail.com"
+#define SENDER_APP_PASS "abcdefghijklmnop"   // 16-char Gmail app password
+#define RECEIVER_EMAIL  "receiver@gmail.com"
+// --------------------------------
+
+#define SMTP_HOST "smtp.gmail.com"
+#define SMTP_PORT 465
+
+// ESP32 GPIO connections
+#define TEMP_PIN   4
+#define BUZZER_PIN 18
+#define FSR_PIN    34
+
+// LED connections
+#define RED_LED  26
+#define BLUE_LED 25
+
+// DS18B20 setup
+OneWire oneWire(TEMP_PIN);
+DallasTemperature sensors(&oneWire);
+SMTPSession smtp;
+
+// Alert thresholds
+const float TEMP_LIMIT = 30.0;
+const int FSR_LIMIT = 1000;
+
+// Temperature monitoring
+float temperature = DEVICE_DISCONNECTED_C;
+bool tempAlert = false;
+bool pressureAlert = false;
+
+unsigned long lastTempRequest = 0;
+unsigned long lastPrint = 0;
+
+const unsigned long TEMP_INTERVAL  = 100;
+const unsigned long PRINT_INTERVAL = 500;
+
+// Email control
+const unsigned long EMAIL_HOLD_MS = 3000;     // alert must last 3 s before email
+const unsigned long EMAIL_GAP_MS  = 120000;   // one email every 2 minutes
+unsigned long alertStart = 0;
+unsigned long lastEmail = 0;
+bool emailSentOnce = false;
+
+// Average 10 readings to reduce noise
+int readFSR() {
+  long sum = 0;
+  for (int i = 0; i < 10; i++) sum += analogRead(FSR_PIN);
+  return sum / 10;
+}
+
+void sendEmail(String subject, String text) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("No WiFi, email skipped");
+    return;
+  }
+
+  Session_Config config;
+  config.server.host_name = SMTP_HOST;
+  config.server.port = SMTP_PORT;
+  config.login.email = SENDER_EMAIL;
+  config.login.password = SENDER_APP_PASS;
+  config.login.user_domain = "";
+  config.time.ntp_server = "pool.ntp.org,time.nist.gov";
+  config.time.gmt_offset = 5;
+  config.time.day_light_offset = 0;
+
+  SMTP_Message message;
+  message.sender.name = "Smart Insole";
+  message.sender.email = SENDER_EMAIL;
+  message.subject = subject;
+  message.addRecipient("User", RECEIVER_EMAIL);
+  message.text.content = text.c_str();
+  message.text.charSet = "us-ascii";
+  message.text.transfer_encoding = Content_Transfer_Encoding::enc_7bit;
+
+  smtp.debug(1);
+  if (!smtp.connect(&config)) {
+    Serial.println("SMTP connect failed");
+    return;
+  }
+  if (!MailClient.sendMail(&smtp, &message)) {
+    Serial.println("Send failed: " + smtp.errorReason());
+  } else {
+    Serial.println("Email sent");
+  }
+  smtp.closeSession();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  sensors.begin();
+  sensors.setResolution(9);
+  sensors.setWaitForConversion(false);
+  sensors.requestTemperatures();
+  lastTempRequest = millis();
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(BLUE_LED, OUTPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(BLUE_LED, LOW);
+
+  analogReadResolution(12);
+
+  // Connect WiFi (waits max 15 s so the system still works without WiFi)
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting WiFi");
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) Serial.println("\nWiFi connected");
+  else Serial.println("\nWiFi not connected, running without email");
+
+  Serial.println("ESP32 Monitoring System Started");
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Read FSR (averaged)
+  int fsrValue = readFSR();
+  pressureAlert = (fsrValue >= FSR_LIMIT);
+
+  // Temperature
+  if (currentMillis - lastTempRequest >= TEMP_INTERVAL) {
+    temperature = sensors.getTempCByIndex(0);
+
+    tempAlert =
+      (temperature != DEVICE_DISCONNECTED_C &&
+       temperature != 85.0 &&
+       temperature >= TEMP_LIMIT);
+
+    sensors.requestTemperatures();
+    lastTempRequest = currentMillis;
+  }
+
+  // LEDs and buzzer (instant local alert)
+  digitalWrite(RED_LED, pressureAlert ? HIGH : LOW);
+  digitalWrite(BLUE_LED, tempAlert ? HIGH : LOW);
+  digitalWrite(BUZZER_PIN, (tempAlert || pressureAlert) ? HIGH : LOW);
+
+  // Email alert
+  bool anyAlert = (tempAlert || pressureAlert);
+  if (anyAlert) {
+    if (alertStart == 0) alertStart = currentMillis;
+
+    bool heldLongEnough = (currentMillis - alertStart >= EMAIL_HOLD_MS);
+    bool gapOver = !emailSentOnce || (currentMillis - lastEmail >= EMAIL_GAP_MS);
+
+    if (heldLongEnough && gapOver) {
+      String m = "ALERT from Smart Insole\n";
+      if (pressureAlert) m += "High pressure. FSR reading: " + String(fsrValue) + "\n";
+      if (tempAlert)     m += "High temperature: " + String(temperature, 1) + " C\n";
+      m += "Please check the foot.";
+      sendEmail("Smart Insole ALERT", m);
+      lastEmail = millis();
+      emailSentOnce = true;
+    }
+  } else {
+    alertStart = 0;
+  }
+
+  // Serial display
+  if (currentMillis - lastPrint >= PRINT_INTERVAL) {
+    lastPrint = currentMillis;
+
+    Serial.println("---------------------------");
+    Serial.print("Temperature: ");
+    if (temperature == DEVICE_DISCONNECTED_C) {
+      Serial.println("Sensor disconnected!");
+    } else {
+      Serial.print(temperature);
+      Serial.println(" C");
+    }
+
+    Serial.print("FSR Reading: ");
+    Serial.println(fsrValue);
+
+    if (anyAlert) {
+      Serial.println("ALERT DETECTED!");
+      if (tempAlert)     Serial.println("High Temperature Alert");
+      if (pressureAlert) Serial.println("High Pressure Alert");
+    } else {
+      Serial.println("Normal Condition");
+    }
+  }
+}
